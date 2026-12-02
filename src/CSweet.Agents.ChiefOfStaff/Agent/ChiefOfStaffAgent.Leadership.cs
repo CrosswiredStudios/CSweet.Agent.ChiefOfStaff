@@ -176,6 +176,7 @@ public sealed partial class ChiefOfStaffAgent : IPersonalTodoClaimPolicy
         {
             "product" or "offering" => new[] { "product-manager" },
             "creative" => new[] { "creative-director" },
+            "financial" or "financial-legal" => new[] { "chief-financial-officer", "finance-lead", "financial-controller" },
             // Legal/financial professional requirements still need interpretation.
             _ => Array.Empty<string>()
         };
@@ -239,6 +240,7 @@ question instead of asking for a generic capacity/authority reconfirmation. If p
 can be retried after recovery; do not ask the owner to supply information available through platform reads.
 For a question about an existing employee, retain their referenced accountableOwnerId so the platform can offer a named confirmation.
 In Game Studio mode the selected focus determines the first leadership workflow. Only Creative & Product calls for a Video Game Director (game-director). Research, Financial and Legal & IP must assess their own leadership needs without requiring or recommending a Director first. A research-lead, research-director or chief-science-officer may lead research; a finance-lead, financial-controller or chief-financial-officer may lead finance; a legal-lead, legal-counsel or chief-legal-officer may coordinate legal work. Choose the smallest appropriate coverage supported by the evidence. The Director's Creative Director and Producer are its direct reports; never propose those subordinate game roles yourself.
+When the selected Financial or Financial & Legal focus reveals a budgeting, paid inference or financial reporting gap, recommend chief-financial-officer for that responsibility. Review existing finance assignments first. Keep legal coverage separate.
 A human-required or licensed professional need must use Question or External, never an agent hire. Unknown budget is unknown;
 zero package price does not establish zero operating cost. Choose the smallest justified next action.
 Return JSON only with these exact fields:
@@ -249,7 +251,7 @@ Return JSON only with these exact fields:
 "humanRequired":false,"reviewAt":null}.
 Use an actual allowed string, not the pipe-separated alternatives. AdequatelyCovered requires supported accountable ownership.
 If owner accountability or essential evidence is unknown, ask one specific question. A Hire is only a verified CEO-direct
-product-manager, game-director (Game Studio Creative & Product), research/finance/legal lead for the matching Game Studio focus, or creative-director (media) gap. Legal agents may coordinate work but cannot fill a licensed-human requirement. Do not recommend a hire to fill a title or claim that a matching candidate is available. Never claim an external engagement is complete.
+chief-financial-officer (Financial or financial responsibilities within Financial & Legal), product-manager, game-director (Game Studio Creative & Product), research/finance/legal lead for the matching Game Studio focus, or creative-director (media) gap. Legal agents may coordinate work but cannot fill a licensed-human requirement. Do not recommend a hire to fill a title or claim that a matching candidate is available. Never claim an external engagement is complete.
 When asking who owns an unassigned responsibility, leave accountableOwnerId null. A CEO title is not domain ownership.
 Only populate roleKey, roleTitle and roleObjective for Hire; leave them null for every other nextAction.
 """),
