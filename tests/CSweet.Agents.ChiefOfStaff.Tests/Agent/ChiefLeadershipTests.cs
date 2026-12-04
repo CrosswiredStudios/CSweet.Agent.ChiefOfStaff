@@ -1,5 +1,6 @@
 using System.Text.Json;
 using CSweet.Agent.SDK;
+using CSweet.Agent.Testing;
 using CSweet.Agents.ChiefOfStaff.Agent;
 using CSweet.Agents.ChiefOfStaff.Contracts;
 using CSweet.Agents.ChiefOfStaff.Orchestration;
@@ -116,6 +117,47 @@ public sealed class ChiefLeadershipTests
             { state = state with { Paused = false, ProactiveEnabled = false, NextAssessmentId = null }; return Task.FromResult(state); });
         await DeliverLeadershipInputAsync(runtime, new Model("must not run"), "Resume proactive leadership");
         Assert.Contains(runtime.Progress, x => x.GetProperty("delta").GetString()!.Contains("Leadership assessment cannot start", StringComparison.Ordinal));
+    }
+
+    [Fact, Trait("Category", "AgentHarness")]
+    public async Task OwnerPauseAndResumeControlTheNextLeadershipAssessment()
+    {
+        var state = State();
+        var model = new Model(JsonSerializer.Serialize(new ChiefCoverageResult("NotApplicable", "Unresolved", null,
+            "Outside the current business scope.", "None", [])));
+        var controls = new List<bool>();
+        var accepted = new List<Guid>();
+        var runtime = new AgentTestRuntime()
+            .RegisterCapability<ReadChiefLeadershipRequest, ChiefLeadershipSnapshot>(ChiefLeadershipCapabilities.Read, (_, _) => Task.FromResult(state))
+            .RegisterCapability<ControlChiefLeadershipRequest, ChiefLeadershipSnapshot>(ChiefLeadershipCapabilities.Control, (request, _) =>
+            {
+                controls.Add(request.Paused);
+                state = state with { Paused = request.Paused };
+                return Task.FromResult(state);
+            })
+            .RegisterCapability<RecordChiefAssessmentRequest, ChiefCoverageAssessment>(ChiefLeadershipCapabilities.Assess, (request, _) =>
+            {
+                accepted.Add(request.AssessmentId);
+                return Task.FromResult(state.Assessments.Single() with { ExecutionStatus = "Complete" });
+            });
+        var business = Guid.NewGuid().ToString();
+        var conversation = Guid.NewGuid().ToString();
+        var owner = Guid.NewGuid().ToString();
+        AgentTestHost Restart() => new(new ChiefOfStaffAgent(model, NullLogger<ChiefOfStaffAgent>.Instance, new Orchestrator()),
+            runtime, businessId: business);
+        foreach (var paused in new[] { true, false })
+        {
+            var instruction = new UserMessageReceived(Guid.NewGuid(), conversation, owner,
+                paused ? "Pause proactive leadership" : "Resume proactive leadership", null, Guid.NewGuid());
+            var result = await Restart().DeliverEventAsync(ChiefOfStaffProfile.UserMessageReceivedEvent, instruction);
+            Assert.True(result.Succeeded, result.Error);
+            Assert.Equal(paused, state.Paused);
+            var wake = await Restart().DeliverEventAsync(ChiefLeadershipCapabilities.Changed, new { });
+            Assert.True(wake.Succeeded, wake.Error);
+            Assert.Equal(paused ? 0 : 1, model.Calls);
+        }
+        Assert.Equal(new[] { true, false }, controls);
+        Assert.Equal(state.NextAssessmentId, Assert.Single(accepted));
     }
 
     [Fact]

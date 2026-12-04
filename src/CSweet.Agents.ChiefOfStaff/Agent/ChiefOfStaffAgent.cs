@@ -279,7 +279,6 @@ public sealed partial class ChiefOfStaffAgent : CSweetManagerAgentBase, IAgentAc
             incoming.Attempt);
 
         var currentMessage = ReadCurrentUserMessage(incoming);
-        if (await TryHandleLeadershipInputAsync(incoming, context, turnStream, cancellationToken)) return;
         if (await HandleHiringPolicyAnswerAsync(Guid.Parse(conversationId), incoming.TurnId, currentMessage, context, cancellationToken) is { } hiringAnswer)
         {
             if (hiringAnswer.QuestionMessageId is { } questionMessageId)
@@ -291,11 +290,7 @@ public sealed partial class ChiefOfStaffAgent : CSweetManagerAgentBase, IAgentAc
                 await turnStream.CommitAsync(hiringAnswer.Acknowledgment, cancellationToken);
             return;
         }
-        if (await TryStartHiringPolicyChangeAsync(parsedConversationId, incoming.TurnId, currentMessage, context, cancellationToken))
-        {
-            await turnStream.CommitAsync("Let’s update my hiring preferences.", cancellationToken);
-            return;
-        }
+        if (await TryHandleLeadershipInputAsync(incoming, context, turnStream, cancellationToken)) return;
         await turnStream.ActivityStartedAsync(
             "Chief of Staff accepted the request.",
             new Dictionary<string, string>(StringComparer.Ordinal)

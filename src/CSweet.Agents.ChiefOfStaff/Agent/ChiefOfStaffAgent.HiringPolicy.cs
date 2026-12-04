@@ -19,6 +19,8 @@ public sealed partial class ChiefOfStaffAgent
                     "Once the owner chooses a focus and a leadership gap is supported, upsert the recommendation and let the deterministic runtime hire within this policy. " +
                     "Do not ask whether to proceed, move to Marketplace, review candidates, or confirm the selected hire. " +
                     "Do not claim completion before the platform reports it. A real configuration or authority blocker needs only the missing input, not renewed hiring approval.";
+            if (policy.SetupComplete && policy.Settings.Mode == HiringSelectionMode.ChooseCandidates)
+                return "Live platform hiring policy: the owner chooses candidates. Describe the role and present the eligible candidates. Leave the selection and hiring decision to the owner.";
             return "Live platform hiring policy: owner candidate review is required. Select a supported staffing recommendation without asking whether to open Marketplace; the runtime supplies the review action.";
         }
         catch (PlatformCapabilityException)
@@ -29,12 +31,16 @@ public sealed partial class ChiefOfStaffAgent
 
     internal static string ReadCurrentUserMessage(UserMessageReceived incoming)
     {
-        if (incoming.CurrentMessageContent is { } current) return current.Trim();
+        return incoming.CurrentMessageContent?.Trim() ?? incoming.Context?.GetValueOrDefault("currentUserMessage")?.Trim() ?? CurrentText(incoming.Message);
+    }
+
+    private static string CurrentText(string message)
+    {
         // Compatibility with platforms that wrap the message but do not send its
         // separate field. Only the final current-message block controls setup.
         const string opening = "<current_user_message>";
         const string closing = "</current_user_message>";
-        var text = incoming.Message.Trim();
+        var text = message.Trim();
         var start = text.LastIndexOf(opening, StringComparison.Ordinal);
         if (start >= 0 && text.EndsWith(closing, StringComparison.Ordinal))
             return text[(start + opening.Length)..^closing.Length].Trim();
@@ -55,34 +61,36 @@ public sealed partial class ChiefOfStaffAgent
         return true;
     }
 
-    private static async Task<bool> TryStartHiringPolicyChangeAsync(Guid conversationId, Guid turnId, string text, AgentRuntimeContext context, CancellationToken token)
+    public override Task<DelegationIntent> ClassifyDelegationIntentAsync(CommunicationMessageReceivedEvent incoming,
+        AgentRuntimeContext context, CancellationToken token)
     {
-        if (turnId == Guid.Empty || !IsHiringPolicyChangeRequest(text)) return false;
-        try
-        {
-            var policy = await context.Platform.InvokeAsync<object, HiringPolicyResponse>(HiringAutonomyCapabilities.Read, new { }, token);
-            await AskHiringPolicyQuestionAsync(conversationId, policy with { SetupStage = "mode" }, context, token, turnId.ToString("N"));
-            return true;
-        }
-        catch (PlatformCapabilityException) { return false; }
+        var text = incoming.Context?.GetValueOrDefault("currentUserMessage")?.Trim() ?? CurrentText(incoming.Message);
+        return IsHiringPolicyAnswer(text) || IsHiringPolicyChangeRequest(text) ||
+            text.TrimEnd('.').Equals("Pause proactive leadership", StringComparison.OrdinalIgnoreCase) ||
+            text.TrimEnd('.').Equals("Resume proactive leadership", StringComparison.OrdinalIgnoreCase)
+            ? Task.FromResult(new DelegationIntent("Other", null, null, null, null))
+            : base.ClassifyDelegationIntentAsync(incoming, context, token);
     }
 
     internal static bool IsHiringPolicyChangeRequest(string text)
     {
-        text = text.Trim();
+        text = text.Trim().Replace('’', '\'');
         // A question about policy is informational. Do not open setup from quoted history,
         // an answer's presentation text, or the assistant's response.
-        if (text.StartsWith("Decision:", StringComparison.OrdinalIgnoreCase) ||
-            !new[] { "change ", "update ", "set ", "switch ", "please change ", "please update ", "please set ", "please switch ",
-                "let's change ", "let’s change ", "i want to change ", "i would like to update ",
-                "can you change ", "could you update ", "would you change ", "hire automatically", "automatically hire" }
-                .Any(prefix => text.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) ||
-            !(text.Contains("hire automatically", StringComparison.OrdinalIgnoreCase) ||
-              text.Contains("automatically hire", StringComparison.OrdinalIgnoreCase) ||
-              text.Contains("hiring", StringComparison.OrdinalIgnoreCase) &&
-              (text.Contains("mode", StringComparison.OrdinalIgnoreCase) || text.Contains("autonomy", StringComparison.OrdinalIgnoreCase) || text.Contains("preferences", StringComparison.OrdinalIgnoreCase)))) return false;
-        return true;
+        foreach (var prefix in new[] { "please ", "you can just ", "you can ", "i want you to ", "i'd like you to ",
+            "let's ", "i want to ", "i would like to ", "can you ", "could you ", "would you " })
+            if (text.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) { text = text[prefix.Length..]; break; }
+        if (new[] { "automatically hire", "hire automatically", "hire your recommended candidates automatically", "automatic hiring", "stop automatic hiring",
+            "recommend candidates", "ask me before each hire", "ask me before hiring", "review each hire", "let me choose candidates",
+            "choose candidates", "i'll choose the candidates" }.Any(s => text.StartsWith(s, StringComparison.OrdinalIgnoreCase))) return true;
+        return new[] { "change ", "update ", "set ", "switch " }.Any(s => text.StartsWith(s, StringComparison.OrdinalIgnoreCase))
+            && (text.Contains("hiring", StringComparison.OrdinalIgnoreCase) || text.Contains("candidates", StringComparison.OrdinalIgnoreCase));
     }
+
+    private static bool IsHiringPolicyAnswer(string text) => text.Split('\n', 2)[0].TrimEnd() is
+        "Decision: How should I help with hiring?" or "Decision: How much automatic hiring authority should I have?" or
+        "Decision: Which publishers should I consider for hiring?" or "Decision: What automatic hiring cost limits should I use?" or
+        "Decision: Which permissions may new hiring packages request?";
 
     private sealed record HiringPolicyAnswerResult(Guid? QuestionMessageId,
         string Acknowledgment = "Your hiring preferences are saved.");
@@ -90,23 +98,35 @@ public sealed partial class ChiefOfStaffAgent
     private async Task<HiringPolicyAnswerResult?> HandleHiringPolicyAnswerAsync(Guid conversationId, Guid turnId, string text,
         AgentRuntimeContext context, CancellationToken token)
     {
-        if (turnId == Guid.Empty || !text.StartsWith("Decision: ", StringComparison.Ordinal) ||
-            !(text.Contains("hiring", StringComparison.OrdinalIgnoreCase) || text.Contains("publisher", StringComparison.OrdinalIgnoreCase))) return null;
+        var change = IsHiringPolicyChangeRequest(text);
+        if (turnId == Guid.Empty || !(change || IsHiringPolicyAnswer(text))) return null;
         HiringPolicyResponse policy;
         try
         {
             policy = await context.Platform.InvokeAsync<object, HiringPolicyResponse>(HiringAutonomyCapabilities.Read, new { }, token);
-            policy = await context.Platform.InvokeAsync<CaptureHiringPolicyDecisionRequest, HiringPolicyResponse>(
+            try { policy = await context.Platform.InvokeAsync<CaptureHiringPolicyDecisionRequest, HiringPolicyResponse>(
                     HiringAutonomyCapabilities.CaptureDecision, new(Guid.Empty, policy.Revision, turnId), token);
+            }
+            catch (PlatformCapabilityException exception) when (change && exception.Code == PlatformCapabilityErrorCode.ValidationFailed)
+            {
+                return new(await AskHiringPolicyQuestionAsync(conversationId, policy with { SetupStage = "mode" }, context, token, turnId.ToString("N")));
+            }
         }
-        catch (PlatformCapabilityException exception) when (exception.Code == PlatformCapabilityErrorCode.ValidationFailed)
+        catch (PlatformCapabilityException exception) when (exception.Code is PlatformCapabilityErrorCode.ValidationFailed or PlatformCapabilityErrorCode.Conflict)
         {
             // The platform could not bind this answer to the current authorized decision.
             // Do not create another wizard or report a successful save from presentation text.
             return new(null, "That hiring choice is no longer current. Your preferences were not changed.");
         }
-        catch (PlatformCapabilityException) { return null; }
+        catch (PlatformCapabilityException exception) when (exception.Retryable != true)
+        {
+            return new(null, "I couldn’t verify that hiring change. Open Chief hiring settings to review or update the saved policy.");
+        }
         if (!policy.SetupComplete) return new(await AskHiringPolicyQuestionAsync(conversationId, policy, context, token));
+        if (change) return new(null, policy.Settings.Mode switch {
+            HiringSelectionMode.Automatic => $"Automatic hiring is active with {policy.Settings.AutomaticLevel} authority.",
+            HiringSelectionMode.ChooseCandidates => "You’ll choose candidates yourself. I’ll show you the eligible options.",
+            _ => "I’ll recommend candidates and wait for your approval before hiring." });
         else
         {
             var operating = await _orchestrator.AssembleContextAsync(context, token);
@@ -169,7 +189,8 @@ public sealed partial class ChiefOfStaffAgent
         };
         var key = $"hiring-policy:{policy.InstallationId:N}:{policy.SetupStage}:{policy.Revision}:{retry}";
         var opening = policy.SetupStage == "mode"
-            ? "Before we choose the company’s focus, let’s agree on how I should help with hiring. I’ll recommend candidates unless you choose another mode."
+            ? retry is null ? "Before we choose the company’s focus, let’s agree on how I should help with hiring. I’ll recommend candidates unless you choose another mode."
+                : "Choose how you’d like me to handle hiring."
             : policy.SetupStage == "costs"
                 ? "Choose free agents only, or tell me your limits—for example: 10 USD per hire, 100 USD total. You can also set exact limits in Chief hiring settings."
                 : "Let’s finish your hiring preferences.";

@@ -12,6 +12,86 @@ namespace CSweet.Agents.ChiefOfStaff.Tests.Profiles;
 
 public sealed class OperatingProfileOnboardingTests
 {
+    // The local model returned this acknowledgment when the direct message missed the policy handler.
+    private const string IncidentReply = """
+        Noted as your standing preference, Matt — I'll let the runtime act on my recommendations rather than asking you to vet each candidate in chat.
+
+        Two facts about the current state:
+
+        - The live hiring setting on my installation is still **owner review required**. That switch is yours in Chief hiring settings; I can't and won't widen my own authority.
+
+        - One role is open: **Video Game Director** (priority 1, unfilled) — the CEO-direct owner of your game portfolio, approved pitches, and game-team staffing. While the setting stands, it stops at candidate review for your approval.
+
+        Nobody has been hired yet. Once that setting is on automatic, the runtime selects and hires the Director under the platform's own authorization checks.
+        """;
+
+    [Theory, Trait("Category", "AgentHarness")]
+    [InlineData("You can just automatically hire your recommended candidates moving forward", HiringSelectionMode.Automatic)]
+    [InlineData("Please recommend candidates for my approval", HiringSelectionMode.RecommendCandidates)]
+    [InlineData("Let me choose candidates from now on", HiringSelectionMode.ChooseCandidates)]
+    public async Task OwnerHiringInstructionControlsNextHiringWake(string instruction, HiringSelectionMode mode)
+    {
+        var initialMode = mode == HiringSelectionMode.Automatic ? HiringSelectionMode.ChooseCandidates : HiringSelectionMode.Automatic;
+        var policy = new HiringPolicyResponse(Guid.NewGuid(), 1, new(initialMode), true, SetupStage: "complete");
+        var h = new Harness(IncidentReply, hiringPolicy: policy);
+        foreach (var capability in new[] { PlatformCapabilities.FinanceProfileRead, PlatformCapabilities.OrganizationSnapshotRead,
+            PlatformCapabilities.ManagementCycleRead, PlatformCapabilities.HiringRecommendationList, PlatformCapabilities.BusinessPatternSearch })
+            h.Runtime.RegisterCapability<JsonElement, JsonElement>(capability, (_, _) =>
+                throw new PlatformCapabilityException(capability, PlatformCapabilityErrorCode.Denied, "Optional operating context unavailable"));
+        var turn = Guid.NewGuid();
+        var authorityTurn = Guid.NewGuid();
+        var recommendation = Guid.NewGuid();
+        var selections = new List<Guid>();
+        var submissions = new List<Guid>();
+        var candidate = new AvailableAgent("candidate", "director", AgentCatalogSource.Installed, [], AgentAvailabilityState.AvailableToInstall,
+            null, "Director", "Direct the studio", "C-Sweet", "Leadership", [], [], [], 0, "USD", null, 0, null, null, 1, "First party");
+        h.Runtime.RegisterCapability<JsonElement, HiringPolicyResponse>(HiringAutonomyCapabilities.Read, (_, _) => Task.FromResult(policy))
+            .RegisterCapability<CaptureHiringPolicyDecisionRequest, HiringPolicyResponse>(HiringAutonomyCapabilities.CaptureDecision, (request, _) =>
+            {
+                Assert.Equal(policy.Revision, request.ExpectedRevision);
+                Assert.Equal(policy.Revision == 1 ? turn : authorityTurn, request.AnswerTurnId);
+                var complete = mode != HiringSelectionMode.Automatic || request.AnswerTurnId == authorityTurn;
+                policy = policy with { Revision = policy.Revision + 1, Settings = new(mode, AutomaticHiringLevel.BroadDelegation),
+                    SetupComplete = complete, SetupStage = complete ? "complete" : "level" };
+                return Task.FromResult(policy);
+            })
+            .RegisterCapability<SelectHiringCandidateRequest, HiringCandidateSelectionResponse>(HiringAutonomyCapabilities.SelectCandidate, (request, _) =>
+            {
+                selections.Add(request.RecommendationId);
+                var effective = policy.SetupComplete ? policy.Settings.Mode : HiringSelectionMode.RecommendCandidates;
+                return Task.FromResult(new HiringCandidateSelectionResponse(request.RecommendationId, effective,
+                    effective == HiringSelectionMode.ChooseCandidates ? null : candidate, "Eligible candidate"));
+            })
+            .RegisterCapability<SubmitDelegatedHireRequest, DelegatedHireResponse>(HiringAutonomyCapabilities.Submit, (request, _) =>
+            {
+                submissions.Add(request.RecommendationId);
+                return Task.FromResult(new DelegatedHireResponse(request.RecommendationId, Guid.NewGuid(), "Queued", null));
+            });
+        AgentTestHost Restart() => new(h.NewAgent(), h.Runtime, businessId: h.OrganizationId.ToString(), installationId: policy.InstallationId.ToString());
+        UserMessageReceived Message(string content, Guid id) => new(Guid.NewGuid(), h.ConversationId.ToString(), Guid.NewGuid().ToString(), content, null, id);
+        var host = Restart();
+        var received = await host.DeliverEventAsync(ChiefOfStaffProfile.UserMessageReceivedEvent, Message(instruction, turn));
+        Assert.True(received.Succeeded, received.Error);
+        if (mode == HiringSelectionMode.Automatic)
+        {
+            var card = Assert.Single(h.Decisions.Values);
+            Assert.Equal("How much automatic hiring authority should I have?", card.Prompt);
+            var pending = await host.DeliverEventAsync(HiringCandidateReviewWake.EventType, new HiringCandidateReviewWake(recommendation));
+            Assert.True(pending.Succeeded, pending.Error);
+            Assert.Empty(submissions);
+            var broad = Assert.Single(card.Options, x => x.Id == "broad");
+            var answered = await Restart().DeliverEventAsync(ChiefOfStaffProfile.UserMessageReceivedEvent,
+                Message($"Decision: {card.Prompt}\nAnswer: {broad.Label}", authorityTurn));
+            Assert.True(answered.Succeeded, answered.Error);
+        }
+        Assert.True(policy.SetupComplete);
+        Assert.Equal(mode, policy.Settings.Mode);
+        var wake = await Restart().DeliverEventAsync(HiringCandidateReviewWake.EventType, new HiringCandidateReviewWake(recommendation));
+        Assert.True(wake.Succeeded, wake.Error);
+        Assert.Equal(recommendation, selections.Last());
+        Assert.Equal(mode == HiringSelectionMode.Automatic ? new[] { recommendation } : Array.Empty<Guid>(), submissions);
+        Assert.Equal(0, h.Model.Calls);
+    }
     [Fact]
     public async Task StaleHiringAnswerDoesNotReopenWizardOrClaimASave()
     {
@@ -339,6 +419,12 @@ public sealed class OperatingProfileOnboardingTests
         var decision = Assert.Single(harness.Decisions.Values);
         Assert.Equal("How much automatic hiring authority should I have?", decision.Prompt);
         var broad = Assert.Single(decision.Options, option => option.Id == "broad");
+        var retryHost = new AgentTestHost(harness.NewAgent(), harness.Runtime, businessId: harness.OrganizationId.ToString(), installationId: policy.InstallationId.ToString());
+        var replay = await retryHost.DeliverEventAsync(ChiefOfStaffProfile.UserMessageReceivedEvent, answer);
+        Assert.True(replay.Succeeded, replay.Error);
+        var retained = Assert.Single(harness.Decisions.Values);
+        Assert.Equal(decision.IdempotencyKey, retained.IdempotencyKey);
+        Assert.Equal(decision.ConversationMessageId, retained.ConversationMessageId);
         // The platform requires this disclosure in the description when it captures broad authority.
         Assert.Contains("grant their requested permissions", broad.Description);
         Assert.StartsWith("I could hire the leaders I recommend", broad.Description);

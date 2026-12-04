@@ -114,7 +114,10 @@ public sealed class TargetModelLeadershipTests(ITestOutputHelper output)
         public async Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
         {
             var endpoint = new Uri(Environment.GetEnvironmentVariable("CSWEET_CHIEF_MODEL_URL")!.TrimEnd('/') + "/chat/completions");
-            Assert.True(endpoint.IsLoopback, "This opt-in fixture only permits a local model endpoint.");
+            var privateNetworks = new[] { "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7" };
+            Assert.True(endpoint.IsLoopback || System.Net.IPAddress.TryParse(endpoint.IdnHost, out var address) &&
+                privateNetworks.Any(network => System.Net.IPNetwork.Parse(network).Contains(address)),
+                "This opt-in fixture requires a loopback or private network model endpoint.");
             Calls++;
             using var response = await client.PostAsJsonAsync(endpoint, new {
                 model = Environment.GetEnvironmentVariable("CSWEET_CHIEF_MODEL"),
