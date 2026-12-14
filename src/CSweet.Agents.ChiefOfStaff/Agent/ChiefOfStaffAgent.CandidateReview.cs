@@ -26,7 +26,7 @@ public sealed partial class ChiefOfStaffAgent
                 c.Price, c.Currency, c.Publisher, firstParty = c.Source == AgentCatalogSource.FirstPartyCatalog ||
                     c.AlternateSources.Contains(AgentCatalogSource.FirstPartyCatalog) }) };
         var choice = await AgentModelJson.ReadAsync(model, [
-            new(ChatRole.System, """
+            new(ChatRole.System, CSweet.Agent.SDK.DeliveryInstructions.Overview + " A qualified technical employee can maintain a pipeline without a separate hire.\n" + """
                 Choose the software agent most suited to the approved role and the project's actual work.
                 Compare every supplied profile on evidence of relevant experience, responsibilities and constraints.
                 The platform has already verified every candidate meets every required capability, using package
