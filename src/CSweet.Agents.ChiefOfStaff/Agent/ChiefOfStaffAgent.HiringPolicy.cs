@@ -17,7 +17,9 @@ public sealed partial class ChiefOfStaffAgent
             if (policy.SetupComplete && policy.Settings.Mode == HiringSelectionMode.Automatic)
                 return $"Live platform hiring policy: Automatic hiring; authority {policy.Settings.AutomaticLevel}; publishers {policy.Settings.Publishers}. " +
                     "Once the owner chooses a focus and a leadership gap is supported, upsert the recommendation and let the deterministic runtime hire within this policy. " +
-                    "Do not ask whether to proceed, move to Marketplace, review candidates, or confirm the selected hire. " +
+                    "C-Sweet rates access and returns the effective hiring mode per candidate. Never infer risk from the title or publisher. " +
+                    "When the platform requires review, recommend the candidate and explain the recorded access reason. Never change the threshold. " +
+                    "Do not ask whether to proceed, move to Marketplace, review candidates, or confirm an eligible automatic hire. " +
                     "Do not claim completion before the platform reports it. A real configuration or authority blocker needs only the missing input, not renewed hiring approval.";
             if (policy.SetupComplete && policy.Settings.Mode == HiringSelectionMode.ChooseCandidates)
                 return "Live platform hiring policy: the owner chooses candidates. Describe the role and present the eligible candidates. Leave the selection and hiring decision to the owner.";
@@ -88,7 +90,7 @@ public sealed partial class ChiefOfStaffAgent
     }
 
     private static bool IsHiringPolicyAnswer(string text) => text.Split('\n', 2)[0].TrimEnd() is
-        "Decision: How should I help with hiring?" or "Decision: How much automatic hiring authority should I have?" or
+        "Decision: " + HiringRiskChoice.Prompt or "Decision: How should I help with hiring?" or "Decision: How much automatic hiring authority should I have?" or
         "Decision: Which publishers should I consider for hiring?" or "Decision: What automatic hiring cost limits should I use?" or
         "Decision: Which permissions may new hiring packages request?";
 
@@ -124,6 +126,8 @@ public sealed partial class ChiefOfStaffAgent
         }
         if (!policy.SetupComplete) return new(await AskHiringPolicyQuestionAsync(conversationId, policy, context, token));
         if (change) return new(null, policy.Settings.Mode switch {
+            HiringSelectionMode.Automatic when HiringRiskChoice.Ceiling(policy.Settings.AutomaticLevel) is { } limit =>
+                $"I’ll hire automatically up to {limit} risk and recommend higher or unclassified access for your review.",
             HiringSelectionMode.Automatic => $"Automatic hiring is active with {policy.Settings.AutomaticLevel} authority.",
             HiringSelectionMode.ChooseCandidates => "You’ll choose candidates yourself. I’ll show you the eligible options.",
             _ => "I’ll recommend candidates and wait for your approval before hiring." });
@@ -143,15 +147,9 @@ public sealed partial class ChiefOfStaffAgent
     {
         var (prompt, options, recommended) = policy.SetupStage switch
         {
-            "level" => ("How much automatic hiring authority should I have?", new List<RequestUserInputOption>
-            {
-                new("approved", "Approved packages", "I’d use only agents and permissions you’ve already approved.",
-                    "I could fill a role without asking again. You’d still decide whether to allow a new package or new access."),
-                new("bounded", "Within limits", "I’d hire within the spending and access limits you set.",
-                    "You’d set a budget per hire, a total budget, and the access I can grant. I could hire on my own inside those limits."),
-                new("broad", "Broad delegation", "I could hire the leaders I recommend and fill approved team roles. I could install eligible packages and grant their requested permissions.",
-                    "I wouldn’t ask you to review each hire first, so a new hire could get more access than you intended.")
-            }, "approved"),
+            "level" => (HiringRiskChoice.Prompt, HiringRiskChoice.Options.Select(choice =>
+                new RequestUserInputOption(choice.Id, choice.Label, choice.Description,
+                    "I’ll recommend anyone above your limit or with unclassified access for your review. Your budget and mandatory approvals still apply.")).ToList(), "medium"),
             "publishers" => ("Which publishers should I consider for hiring?", new List<RequestUserInputOption>
             {
                 new("prefer", "Prefer first-party", "I’d look for a suitable C-Sweet agent first.",
@@ -184,13 +182,15 @@ public sealed partial class ChiefOfStaffAgent
                 new("choose", "Choose candidates yourself", "I’d explain the role and show you matching candidates.",
                     "You’d compare the candidates and choose who to hire."),
                 new("automatic", "Automatic hiring", "I could hire the leaders I recommend and fill approved team roles.",
-                    "You’d choose how much authority to give me next. Then I could make eligible hires without asking about each one.")
+                    "You’d choose the maximum security risk next. Then I could make eligible hires without asking about each one.")
             }, "recommend")
         };
         var key = $"hiring-policy:{policy.InstallationId:N}:{policy.SetupStage}:{policy.Revision}:{retry}";
         var opening = policy.SetupStage == "mode"
             ? retry is null ? "Before we choose the company’s focus, let’s agree on how I should help with hiring. I’ll recommend candidates unless you choose another mode."
                 : "Choose how you’d like me to handle hiring."
+            : policy.SetupStage == "level"
+                ? "C-Sweet rates the access each agent needs. I’ll hire within your limit and bring higher or unclassified risks to you for review."
             : policy.SetupStage == "costs"
                 ? "Choose free agents only, or tell me your limits—for example: 10 USD per hire, 100 USD total. You can also set exact limits in Chief hiring settings."
                 : "Let’s finish your hiring preferences.";
@@ -216,7 +216,9 @@ public sealed partial class ChiefOfStaffAgent
             _ = await PrepareHiringCandidateAsync(recommendation.Id, context, token);
     }
 
-    private async Task<bool> PrepareHiringCandidateAsync(Guid recommendationId, AgentRuntimeContext context, CancellationToken token)
+    private sealed record HiringReview(string? Reason = null);
+
+    private async Task<HiringReview?> PrepareHiringCandidateAsync(Guid recommendationId, AgentRuntimeContext context, CancellationToken token)
     {
         var comparing = false;
         try
@@ -237,17 +239,20 @@ public sealed partial class ChiefOfStaffAgent
                     if (pending is { DispatchKey: { } key, PlanAuthorId: { } author, Question: { } question })
                         await context.Platform.Communication.SendDirectAgentMessageAsync(author,
                             $"{pending.Title} — {pending.ProjectGoal ?? pending.Objective}\n\n{question}", key, token);
-                    return selected.Mode == HiringSelectionMode.RecommendCandidates;
+                    return selected.Mode == HiringSelectionMode.RecommendCandidates ? new() : null;
                 }
             }
+            // The platform may downgrade this candidate after comparison even while automatic hiring is active.
+            if (selected.Mode == HiringSelectionMode.RecommendCandidates)
+                return new(selected.Candidate?.AccessAssessment is null ? null : selected.Rationale);
             if (selected.Mode == HiringSelectionMode.Automatic && selected.Candidate is not null)
             {
                 var result = await context.Platform.InvokeAsync<SubmitDelegatedHireRequest, DelegatedHireResponse>(
                     HiringAutonomyCapabilities.Submit, new(recommendationId), token);
-                if (result.Status is "Succeeded" or "Starting" or "Queued" or "Building" or "CompletingHire") return false;
+                if (result.Status is "Succeeded" or "Starting" or "Queued" or "Building" or "CompletingHire") return null;
             }
         }
         catch (PlatformCapabilityException) when (!comparing) { /* Existing recommendations retain their marketplace action. */ }
-        return true;
+        return new();
     }
 }

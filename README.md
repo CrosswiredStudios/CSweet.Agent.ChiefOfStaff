@@ -211,3 +211,10 @@ Run `python3 scripts/test-ci-dependencies.py` for the offline resolver regressio
 ## Project pipelines (2.21.0)
 
 Use shared SDK guidance for automated builds, last healthy Development versions and independent review of pinned QA candidates.
+
+## Security limits for automatic hiring (2.22.0)
+
+Choose automatic hiring and select a maximum risk level. Headquarters rates verified access.
+Evelyn submits eligible hires and keeps candidates above the limit or with unknown access
+as recommendations for owner review. Publisher preferences and custom policies remain in
+Chief hiring settings. Existing owner decisions remain in force after an upgrade.

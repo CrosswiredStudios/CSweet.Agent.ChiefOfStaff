@@ -1367,14 +1367,14 @@ impossible, or denied. Otherwise perform the task and return a concise completio
         if (!mentioned && !becameTopThisTurn)
             return;
 
-        if (!await PrepareHiringCandidateAsync(next.Id, context, cancellationToken)) return;
+        if (await PrepareHiringCandidateAsync(next.Id, context, cancellationToken) is not { } review) return;
         _ = await context.Platform.SuggestUserActionAsync(
             new SuggestUserActionRequest(
                 null,
                 chatTurnId,
                 ChiefOfStaffProfile.HiringMarketplaceBrowseWorkflow,
-                "Browse candidates",
-                $"Review Marketplace candidates for the {next.Title} role.",
+                review.Reason is null ? "Browse candidates" : "Review recommended hire",
+                review.Reason ?? $"Review Marketplace candidates for the {next.Title} role.",
                 JsonSerializer.SerializeToElement(new { role = next.Title, recommendationId = next.Id }),
                 $"{idempotencyPrefix}:action:{next.Id:N}"),
             cancellationToken);
@@ -1388,14 +1388,14 @@ impossible, or denied. Otherwise perform the task and return a concise completio
         AgentRuntimeContext context,
         CancellationToken cancellationToken)
     {
-        if (!await PrepareHiringCandidateAsync(recommendationId, context, cancellationToken)) return;
+        if (await PrepareHiringCandidateAsync(recommendationId, context, cancellationToken) is not { } review) return;
         _ = await context.Platform.SuggestUserActionAsync(
             new SuggestUserActionRequest(
                 messageId,
                 null,
                 ChiefOfStaffProfile.HiringMarketplaceBrowseWorkflow,
-                "Browse candidates",
-                $"Review Marketplace candidates for the {role} role.",
+                review.Reason is null ? "Browse candidates" : "Review recommended hire",
+                review.Reason ?? $"Review Marketplace candidates for the {role} role.",
                 JsonSerializer.SerializeToElement(new { role, recommendationId }),
                 idempotencyKey),
             cancellationToken);

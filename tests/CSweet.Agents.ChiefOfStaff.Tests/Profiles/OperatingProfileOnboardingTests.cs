@@ -29,7 +29,8 @@ public sealed class OperatingProfileOnboardingTests
     [InlineData("You can just automatically hire your recommended candidates moving forward", HiringSelectionMode.Automatic)]
     [InlineData("Please recommend candidates for my approval", HiringSelectionMode.RecommendCandidates)]
     [InlineData("Let me choose candidates from now on", HiringSelectionMode.ChooseCandidates)]
-    public async Task OwnerHiringInstructionControlsNextHiringWake(string instruction, HiringSelectionMode mode)
+    [InlineData("Hire automatically", HiringSelectionMode.Automatic, true)]
+    public async Task OwnerHiringInstructionControlsNextHiringWake(string instruction, HiringSelectionMode mode, bool highRisk = false)
     {
         var initialMode = mode == HiringSelectionMode.Automatic ? HiringSelectionMode.ChooseCandidates : HiringSelectionMode.Automatic;
         var policy = new HiringPolicyResponse(Guid.NewGuid(), 1, new(initialMode), true, SetupStage: "complete");
@@ -51,16 +52,18 @@ public sealed class OperatingProfileOnboardingTests
                 Assert.Equal(policy.Revision, request.ExpectedRevision);
                 Assert.Equal(policy.Revision == 1 ? turn : authorityTurn, request.AnswerTurnId);
                 var complete = mode != HiringSelectionMode.Automatic || request.AnswerTurnId == authorityTurn;
-                policy = policy with { Revision = policy.Revision + 1, Settings = new(mode, AutomaticHiringLevel.BroadDelegation),
+                policy = policy with { Revision = policy.Revision + 1, Settings = new(mode, AutomaticHiringLevel.MediumRisk),
                     SetupComplete = complete, SetupStage = complete ? "complete" : "level" };
                 return Task.FromResult(policy);
             })
             .RegisterCapability<SelectHiringCandidateRequest, HiringCandidateSelectionResponse>(HiringAutonomyCapabilities.SelectCandidate, (request, _) =>
             {
                 selections.Add(request.RecommendationId);
-                var effective = policy.SetupComplete ? policy.Settings.Mode : HiringSelectionMode.RecommendCandidates;
+                var effective = policy.SetupComplete && !highRisk ? policy.Settings.Mode : HiringSelectionMode.RecommendCandidates;
                 return Task.FromResult(new HiringCandidateSelectionResponse(request.RecommendationId, effective,
-                    effective == HiringSelectionMode.ChooseCandidates ? null : candidate, "Eligible candidate"));
+                    effective == HiringSelectionMode.ChooseCandidates ? null : candidate with
+                    { AccessAssessment = highRisk ? new(AgentAccessRisk.High, "Bank activity") : new(AgentAccessRisk.Medium, "Project access") },
+                    highRisk ? "Owner review required for bank activity" : "Eligible candidate"));
             })
             .RegisterCapability<SubmitDelegatedHireRequest, DelegatedHireResponse>(HiringAutonomyCapabilities.Submit, (request, _) =>
             {
@@ -75,13 +78,13 @@ public sealed class OperatingProfileOnboardingTests
         if (mode == HiringSelectionMode.Automatic)
         {
             var card = Assert.Single(h.Decisions.Values);
-            Assert.Equal("How much automatic hiring authority should I have?", card.Prompt);
+            Assert.Equal(HiringRiskChoice.Prompt, card.Prompt);
             var pending = await host.DeliverEventAsync(HiringCandidateReviewWake.EventType, new HiringCandidateReviewWake(recommendation));
             Assert.True(pending.Succeeded, pending.Error);
             Assert.Empty(submissions);
-            var broad = Assert.Single(card.Options, x => x.Id == "broad");
+            var medium = Assert.Single(card.Options, x => x.Id == "medium");
             var answered = await Restart().DeliverEventAsync(ChiefOfStaffProfile.UserMessageReceivedEvent,
-                Message($"Decision: {card.Prompt}\nAnswer: {broad.Label}", authorityTurn));
+                Message($"Decision: {card.Prompt}\nAnswer: {medium.Label}", authorityTurn));
             Assert.True(answered.Succeeded, answered.Error);
         }
         Assert.True(policy.SetupComplete);
@@ -89,7 +92,13 @@ public sealed class OperatingProfileOnboardingTests
         var wake = await Restart().DeliverEventAsync(HiringCandidateReviewWake.EventType, new HiringCandidateReviewWake(recommendation));
         Assert.True(wake.Succeeded, wake.Error);
         Assert.Equal(recommendation, selections.Last());
-        Assert.Equal(mode == HiringSelectionMode.Automatic ? new[] { recommendation } : Array.Empty<Guid>(), submissions);
+        if (highRisk)
+        {
+            var replay = await Restart().DeliverEventAsync(HiringCandidateReviewWake.EventType, new HiringCandidateReviewWake(recommendation));
+            Assert.True(replay.Succeeded, replay.Error);
+            Assert.All(selections, id => Assert.Equal(recommendation, id));
+        }
+        Assert.Equal(mode == HiringSelectionMode.Automatic && !highRisk ? new[] { recommendation } : Array.Empty<Guid>(), submissions);
         Assert.Equal(0, h.Model.Calls);
     }
     [Fact]
@@ -376,7 +385,7 @@ public sealed class OperatingProfileOnboardingTests
 
     [Theory]
     [InlineData("mode", "recommend")]
-    [InlineData("level", "approved")]
+    [InlineData("level", "medium")]
     [InlineData("costs", "free")]
     [InlineData("permissions", "none")]
     [InlineData("publishers", "prefer")]
@@ -417,18 +426,17 @@ public sealed class OperatingProfileOnboardingTests
         var result = await host.DeliverEventAsync(ChiefOfStaffProfile.UserMessageReceivedEvent, answer);
         Assert.True(result.Succeeded, result.Error);
         var decision = Assert.Single(harness.Decisions.Values);
-        Assert.Equal("How much automatic hiring authority should I have?", decision.Prompt);
-        var broad = Assert.Single(decision.Options, option => option.Id == "broad");
+        Assert.Equal(HiringRiskChoice.Prompt, decision.Prompt);
+        Assert.Equal("medium", decision.RecommendedOptionId);
         var retryHost = new AgentTestHost(harness.NewAgent(), harness.Runtime, businessId: harness.OrganizationId.ToString(), installationId: policy.InstallationId.ToString());
         var replay = await retryHost.DeliverEventAsync(ChiefOfStaffProfile.UserMessageReceivedEvent, answer);
         Assert.True(replay.Succeeded, replay.Error);
         var retained = Assert.Single(harness.Decisions.Values);
         Assert.Equal(decision.IdempotencyKey, retained.IdempotencyKey);
         Assert.Equal(decision.ConversationMessageId, retained.ConversationMessageId);
-        // The platform requires this disclosure in the description when it captures broad authority.
-        Assert.Contains("grant their requested permissions", broad.Description);
-        Assert.StartsWith("I could hire the leaders I recommend", broad.Description);
-        Assert.Contains("more access than you intended", broad.Impact);
+        Assert.Equal(HiringRiskChoice.Options.Select(x => (x.Id, x.Label, x.Description)),
+            retained.Options.Select(x => (x.Id, x.Label, x.Description)));
+        Assert.All(retained.Options, x => Assert.Contains("unclassified", x.Impact));
     }
 
     [Fact]
