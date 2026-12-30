@@ -1,5 +1,7 @@
 # C-Sweet Chief of Staff
 
+[Version 2.23.0](releases/2.23.0.md) uses SDK 5.80.0 for shared ticket discussions and recovery within existing permissions.
+
 [Version 2.22.1](releases/2.22.1.md) Bind owner questions to the affected work with SDK 5.76.0. Keep unrelated reminders with the team and preserve completed work when reports are replayed.
 
 [Version 2.21.1](releases/2.21.1.md) uses Agent SDK 5.66.0 to retry transient lease renewal failures within the confirmed lease.
